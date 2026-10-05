@@ -132,6 +132,11 @@ This independent reset was experimentally verified after forcibly killing the
 main process: systemd invoked the reset helper and the interface returned to
 NORMAL readback `133`.
 
+If the controller exits unsuccessfully, systemd retries it after ten seconds.
+The unit uses `Restart=on-failure`, so an intentional stop or a handled signal
+does not restart the service. Repeated failures remain subject to systemd's
+start-rate limit.
+
 No software cleanup can be guaranteed after sudden power loss, a kernel crash,
 or loss of the firmware/sysfs interface. The service is therefore installed as
 disabled and should be started manually.
