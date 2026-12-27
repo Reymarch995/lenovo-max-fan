@@ -105,10 +105,11 @@ It does not set a target RPM.
 
 ### Lenovo gradual cooling preset
 
-On the `83D5` with BIOS `NQCN33WW`, EC firmware `1.27`, and kernel
-`7.3.6-1-cachyos-native-bore`, Lenovo's DYTC method selected an alternate
-firmware thermal preset while the laptop was on AC power. The fans rose from
-roughly 2,100/2,000 RPM to 5,500/5,400 RPM in about 50 seconds. The fans then
+The tests used an `83D5` with BIOS `NQCN33WW`, EC firmware `1.27`, and the
+author's custom-compiled CachyOS BORE kernel (`7.3.6-1-cachyos-native-bore`).
+Lenovo's DYTC method selected an alternate firmware thermal preset while the
+laptop was on AC power. The fans rose from roughly 2,100/2,000 RPM to
+5,500/5,400 RPM in about 50 seconds. The fans then
 reached 7,100/7,200 RPM roughly 2.5 seconds after the first FAST request.
 The firmware controls the speed and slew rate during the preset. The preset
 can also affect CPU and GPU thermal policy.
