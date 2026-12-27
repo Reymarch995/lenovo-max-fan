@@ -51,8 +51,9 @@ The controller:
 - writes `fan_mode=0` on normal exit, handled signals, and controller errors;
 - has an independent systemd `ExecStopPost` reset, including when the main
   process is killed;
-- uses only the kernel-exposed VPC sysfs interface at runtime—no direct EC
-  writes, `acpi_call`, proprietary binaries, or reverse-engineering tools; and
+- uses the kernel-exposed VPC sysfs interface for NORMAL and FAST, opens EC
+  telemetry read-only for RPM-based features, and uses `acpi_call` for the
+  optional Lenovo firmware preset; and
 - is installed but neither enabled nor started automatically.
 
 The cleanup cannot run after power loss, a kernel crash, or failure of the
@@ -101,6 +102,63 @@ Stop and restore normal firmware control:
 ```sh
 sudo systemctl stop lenovo-max-fan.service
 ```
+
+### Experimental startup ramp
+
+With the installed fan controllers stopped and AC connected, run this from
+the checkout on the Lenovo `83D5`:
+
+```sh
+sudo ./lenovo-max-fan --firmware-ramp
+```
+
+This option requires BIOS `NQCN33WW`, EC firmware `1.27`, the Performance
+profile, `acpi_call`, and read-only `ec_sys` telemetry. It selects Lenovo's
+gradual cooling preset until the fans approach 5,500/5,400 RPM, then engages
+FAST and restores Performance. If the preset does not reach its target
+within 65 seconds, the controller proceeds to FAST. The preset can temporarily
+change CPU or GPU thermal limits. Stopping with Ctrl+C restores firmware fan
+control and also restores the Performance profile if the ramp is still active.
+
+The shorter pulse-based ramp is also available:
+
+```sh
+sudo ./lenovo-max-fan --ramp
+```
+
+Startup requests FAST for 0.50 seconds followed by 0.60 seconds in NORMAL,
+then FAST for 0.85 seconds followed by 0.55 seconds in NORMAL. Each hold
+starts once the firmware confirms the mode. The controller then enters its
+usual sustained FAST mode. The firmware determines the RPM response, and
+the fans can slow briefly between pulses. Press Ctrl+C to restore firmware
+control.
+
+In two AC-powered starts on BIOS `NQCN33WW`, both fans reached 6,400 RPM
+about six seconds after launch, compared with about 2.5 seconds for immediate
+FAST. RPM dipped between pulses in both runs. Sustained mode reached about
+7,100–7,300 RPM, and stopping restored firmware mode `133`.
+
+### Experimental RPM ceiling
+
+With the installed fan controllers stopped, AC connected, and `ec_sys`
+available in read-only mode, run this from the checkout on the Lenovo `83D5`:
+
+```sh
+sudo ./lenovo-max-fan --rpm-ceiling 5500
+```
+
+Choose 3,500 through 7,000 RPM in 500 RPM steps, or 7,200 RPM. At a ceiling
+of 5,500 RPM, the controller stays in FAST until either fan reads at least
+5,500 RPM. It switches to NORMAL and requests FAST again once both fans
+read at most 5,000 RPM. The fan speeds can overshoot or undershoot during
+mode changes. In NORMAL the firmware can also choose a speed above the ceiling.
+Press Ctrl+C to restore firmware control.
+
+In a ten-second AC-powered test on BIOS `NQCN33WW`, the 5,000 RPM setting
+switched to NORMAL at measured readings of 5,100–5,200 RPM and requested
+FAST again at 4,400–4,500 RPM after the first boost. The faster fan ranged
+from 3,100 to 5,400 RPM after startup while the firmware responded to those
+requests. Stopping restored firmware mode `133`.
 
 Do not enable the service at boot until you have independently established
 that your exact hardware and firmware behave safely.

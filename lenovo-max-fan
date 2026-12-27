@@ -8,6 +8,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 
 FAN_MODE = Path(
@@ -15,7 +16,22 @@ FAN_MODE = Path(
     "VPC2004:00/fan_mode"
 )
 POWER_SUPPLY = Path("/sys/class/power_supply")
+DMI = Path("/sys/class/dmi/id")
+EC_IO = Path("/sys/kernel/debug/ec/ec0/io")
+EC_WRITE_SUPPORT = Path("/sys/module/ec_sys/parameters/write_support")
+ACPI_CALL = Path("/proc/acpi/call")
+DYTC_METHOD = r"\_SB_.PCI0.LPC0.EC0_.VPC0.DYTC"
+DYTC_GET = 0x02
+DYTC_STP_ENABLE = 0x1F4001
+DYTC_STP_DISABLE = 0x0F4001
+EC_THERMAL_MODE_OFFSET = 0x20
+FIRMWARE_RAMP_TIMEOUT_SECONDS = 65.0
+FAN_RPM_OFFSETS = (0x06, 0xFE)
+RPM_CEILINGS = (*range(3500, 7500, 500), 7200)
+RPM_HYSTERESIS = 500
+RPM_POLL_SECONDS = 0.1
 INTERVAL_SECONDS = 8.5
+RAMP_STEPS_SECONDS = ((0.50, 0.60), (0.85, 0.55))
 CONFIRM_TIMEOUT_SECONDS = 1.0
 CONFIRM_POLL_SECONDS = 0.005
 
@@ -64,20 +80,20 @@ def confirm_normal(normal_state: str) -> None:
     raise FanControllerError("NORMAL fan-mode readback was not confirmed")
 
 
-def confirm_fast(normal_state: str) -> str:
+def confirm_fast(normal_state: str, expected_state: str | None = None) -> str:
     deadline = time.monotonic() + CONFIRM_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         require_ac_power()
         write_mode(1)
         state = read_text(FAN_MODE)
-        if state != normal_state:
+        if state == expected_state or (expected_state is None and state != normal_state):
             return state
         time.sleep(CONFIRM_POLL_SECONDS)
     raise FanControllerError("FAST fan-mode readback was not confirmed")
 
 
-def wait_for_retrigger() -> None:
-    deadline = time.monotonic() + INTERVAL_SECONDS
+def wait_with_ac_power(seconds: float) -> None:
+    deadline = time.monotonic() + seconds
     while True:
         require_ac_power()
         remaining = deadline - time.monotonic()
@@ -86,16 +102,133 @@ def wait_for_retrigger() -> None:
         time.sleep(min(remaining, 0.05))
 
 
-def run() -> int:
+def read_fan_rpms(ec: BinaryIO) -> tuple[int, int]:
+    readings = []
+    for offset in FAN_RPM_OFFSETS:
+        ec.seek(offset)
+        reading = ec.read(1)
+        if not reading or reading[0] == 0xFF:
+            raise FanControllerError(f"invalid fan RPM telemetry at EC offset {offset:#04x}")
+        readings.append(reading[0] * 100)
+    return readings[0], readings[1]
+
+
+def require_read_only_ec() -> None:
+    if read_text(EC_WRITE_SUPPORT) != "N":
+        raise FanControllerError("RPM telemetry requires EC writes to be disabled")
+
+
+def run_rpm_ceiling(ceiling: int) -> int:
+    restart_rpm = ceiling - RPM_HYSTERESIS
+    fast = False
+    require_read_only_ec()
+
+    with EC_IO.open("rb", buffering=0) as ec:
+        confirm_normal("133")
+        print(f"max-fan RPM control: NORMAL at {ceiling}, FAST at {restart_rpm}", flush=True)
+        while True:
+            require_ac_power()
+            rpm = max(read_fan_rpms(ec))
+            if fast and rpm >= ceiling:
+                confirm_normal("133")
+                fast = False
+                print(
+                    f"max-fan RPM control: NORMAL confirmed, upper trigger {rpm} RPM",
+                    flush=True,
+                )
+            elif not fast and rpm <= restart_rpm:
+                confirm_fast("133", "3")
+                fast = True
+                print(
+                    f"max-fan RPM control: FAST confirmed, lower trigger {rpm} RPM",
+                    flush=True,
+                )
+            time.sleep(RPM_POLL_SECONDS)
+
+
+def dytc(command: int) -> int:
+    ACPI_CALL.write_text(f"{DYTC_METHOD} {command:#x}\n", encoding="ascii")
+    reply = read_text(ACPI_CALL).rstrip("\0").strip()
+    try:
+        return int(reply, 16)
+    except ValueError as error:
+        raise FanControllerError(f"DYTC command failed: {reply}") from error
+
+
+def read_thermal_mode(ec: BinaryIO) -> bytes:
+    ec.seek(EC_THERMAL_MODE_OFFSET)
+    return ec.read(1)
+
+
+def run_firmware_ramp() -> int:
+    require_read_only_ec()
+    require_ac_power()
+    with EC_IO.open("rb", buffering=0) as ec:
+        initial_profile = dytc(DYTC_GET)
+        # The tested profile is Performance (function 0xB, mode 0x2).
+        if initial_profile & 0xFFFF != 0x2B01 or read_thermal_mode(ec) != b"\x01":
+            raise FanControllerError("--firmware-ramp must start in the firmware Performance profile")
+
+        print("max-fan ramp: selecting Lenovo's gradual cooling preset", flush=True)
+        try:
+            reply = dytc(DYTC_STP_ENABLE)
+            if reply & 0xFF != 1 or read_thermal_mode(ec) != b"\x05":
+                raise FanControllerError(f"gradual cooling preset failed: DYTC={reply:#x}")
+
+            deadline = time.monotonic() + FIRMWARE_RAMP_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                require_ac_power()
+                rpms = read_fan_rpms(ec)
+                if min(rpms) >= 5300 and max(rpms) >= 5400:
+                    print(f"max-fan ramp: handing off to FAST at {rpms[0]}/{rpms[1]} RPM", flush=True)
+                    break
+                time.sleep(RPM_POLL_SECONDS)
+            else:
+                print(
+                    "max-fan ramp: preset timed out; entering FAST",
+                    flush=True,
+                )
+
+            fast_state = confirm_fast("133", "3")
+        finally:
+            reply = dytc(DYTC_STP_DISABLE)
+            if (
+                reply & 0xFF != 1
+                or dytc(DYTC_GET) != initial_profile
+                or read_thermal_mode(ec) != b"\x01"
+            ):
+                raise FanControllerError(f"failed to restore the Performance profile: DYTC={reply:#x}")
+            print("max-fan ramp: restored the Performance profile", flush=True)
+
+    if read_text(FAN_MODE) != fast_state:
+        fast_state = confirm_fast("133", "3")
+    return sustain_fast("133", "3", fast_state)
+
+
+def run(startup_ramp: bool = False) -> int:
     if not FAN_MODE.is_file():
         raise FanControllerError(f"fan interface is missing: {FAN_MODE}")
 
     require_ac_power()
     write_mode(0)
     time.sleep(0.2)
-    normal_state = read_text(FAN_MODE)
+    normal_state = "133" if startup_ramp else read_text(FAN_MODE)
+    expected_fast = "3" if startup_ramp else None
     confirm_normal(normal_state)
-    fast_state = confirm_fast(normal_state)
+
+    if startup_ramp:
+        for fast_seconds, normal_seconds in RAMP_STEPS_SECONDS:
+            confirm_fast(normal_state, expected_fast)
+            print(f"max-fan ramp: FAST for {fast_seconds:.2f}s", flush=True)
+            wait_with_ac_power(fast_seconds)
+            confirm_normal(normal_state)
+            wait_with_ac_power(normal_seconds)
+
+    fast_state = confirm_fast(normal_state, expected_fast)
+    return sustain_fast(normal_state, expected_fast, fast_state)
+
+
+def sustain_fast(normal_state: str, expected_fast: str | None, fast_state: str) -> int:
     print(
         f"max-fan active: NORMAL={normal_state}, FAST={fast_state}, "
         f"retrigger={INTERVAL_SECONDS}s",
@@ -103,9 +236,9 @@ def run() -> int:
     )
 
     while True:
-        wait_for_retrigger()
+        wait_with_ac_power(INTERVAL_SECONDS)
         confirm_normal(normal_state)
-        fast_state = confirm_fast(normal_state)
+        fast_state = confirm_fast(normal_state, expected_fast)
         print(f"max-fan retriggered: FAST={fast_state}", flush=True)
 
 
@@ -122,10 +255,47 @@ def stop_on_signal(signum: int, _frame: object) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--reset", action="store_true", help="write fan_mode=0 and exit"
     )
+    mode.add_argument(
+        "--ramp", action="store_true", help="pulse FAST at startup (experimental, 83D5 only)"
+    )
+    mode.add_argument(
+        "--rpm-ceiling", type=int, choices=RPM_CEILINGS, metavar="RPM",
+        help="switch at measured RPM (3500 to 7000 in 500 RPM steps, or 7200; 83D5 only)",
+    )
+    mode.add_argument(
+        "--firmware-ramp", action="store_true",
+        help="use Lenovo's gradual cooling preset before FAST (83D5 with NQCN33WW only)",
+    )
     args = parser.parse_args()
+
+    if args.ramp or args.rpm_ceiling is not None or args.firmware_ramp:
+        try:
+            supported_model = (
+                read_text(DMI / "sys_vendor") == "LENOVO"
+                and read_text(DMI / "product_name") == "83D5"
+            )
+        except OSError as error:
+            parser.error(f"could not identify laptop: {error}")
+        if not supported_model:
+            parser.error("experimental fan modes require Lenovo DMI model 83D5")
+
+    if args.firmware_ramp:
+        try:
+            supported_firmware = (
+                read_text(DMI / "bios_version") == "NQCN33WW"
+                and read_text(DMI / "ec_firmware_release") == "1.27"
+            )
+            normal_mode = read_text(FAN_MODE) == "133"
+        except OSError as error:
+            parser.error(f"could not identify the firmware: {error}")
+        if not supported_firmware:
+            parser.error("--firmware-ramp requires BIOS NQCN33WW and EC firmware 1.27")
+        if not normal_mode:
+            parser.error("--firmware-ramp must start in NORMAL fan mode")
 
     if args.reset:
         return reset()
@@ -134,8 +304,12 @@ def main() -> int:
         signal.signal(signum, stop_on_signal)
 
     try:
-        return run()
-    except FanControllerError as error:
+        if args.firmware_ramp:
+            return run_firmware_ramp()
+        if args.rpm_ceiling is not None:
+            return run_rpm_ceiling(args.rpm_ceiling)
+        return run(args.ramp)
+    except (FanControllerError, OSError) as error:
         print(f"max-fan stopped: {error}", file=sys.stderr, flush=True)
         return 1
     finally:
