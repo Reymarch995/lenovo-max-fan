@@ -12,8 +12,9 @@ Linux userspace implementation.
 
 AI assistance was used substantially to analyze observations, generate and
 eliminate hypotheses, debug experiments, implement the controller, review its
-failure handling, and write this documentation. The user performed the actual
-experiments and verified the behavior on physical hardware.
+failure handling, and write this documentation. The user performed the original
+FAST-mode experiments. The later cooling-preset measurements were made on the
+same laptop in time-limited tests approved by the user.
 
 ## System under test
 
@@ -101,6 +102,29 @@ the solution.
 The practical result is therefore policy in userspace: retrigger the firmware's
 existing FAST/cleaning state through the already exposed VPC sysfs interface.
 It does not set a target RPM.
+
+### Lenovo gradual cooling preset
+
+On the `83D5` with BIOS `NQCN33WW`, EC firmware `1.27`, and kernel
+`7.3.6-1-cachyos-native-bore`, Lenovo's DYTC method selected an alternate
+firmware thermal preset while the laptop was on AC power. The fans rose from
+roughly 2,100/2,000 RPM to 5,500/5,400 RPM in about 50 seconds. The fans then
+reached 7,100/7,200 RPM roughly 2.5 seconds after the first FAST request.
+The firmware controls the speed and slew rate during the preset. The preset
+can also affect CPU and GPU thermal policy.
+
+In a separate spin-up at about 100 telemetry reads per second, the RPM
+values changed about every 100 ms. Shortening the NORMAL dwell to zero
+still often left about one second before FAST was confirmed. On the 5,000 RPM
+trial, those immediate handoffs produced a range of about 3,400–5,500 RPM
+after startup. The readback delay limits the precision of pulsing FAST.
+
+In a second handoff test, the controller selected the preset through
+`acpi_call`, read RPM through read-only `ec_sys`, and requested FAST at
+5,400/5,300 RPM. It restored Performance at 46.8 seconds, after FAST was
+confirmed. Both fans reached at least 7,000 RPM within about a second of
+that restore, and one sustained FAST retrigger completed. Stopping restored
+VPC readback `133` and preserved the starting DYTC Performance readback.
 
 ## Controller sequence
 
